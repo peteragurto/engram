@@ -3241,6 +3241,81 @@ func TestSessionStartWithExplicitPlainDirectoryUsesDirectoryBasenameProject(t *t
 	}
 }
 
+func TestSessionStartWithDefaultProjectOverridesCwd(t *testing.T) {
+	s := newMCPTestStore(t)
+
+	// Set cwd to a git repo whose project would normally be detected.
+	cwdRepo := t.TempDir()
+	initTestGitRepo(t, cwdRepo)
+	cmd := exec.Command("git", "-C", cwdRepo, "remote", "add", "origin",
+		"git@github.com:user/cwd-project.git")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v\n%s", err, out)
+	}
+	t.Chdir(cwdRepo)
+
+	// Use MCPConfig with DefaultProject set — this should take priority.
+	cfg := MCPConfig{DefaultProject: "override-project"}
+	start := handleSessionStart(s, cfg, NewSessionActivity(10*time.Minute))
+	res, err := start(context.Background(), mcppkg.CallToolRequest{
+		Params: mcppkg.CallToolParams{Arguments: map[string]any{
+			"id": "session-default-project-override",
+		}},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("session start: err=%v isError=%v text=%s", err, res.IsError, callResultText(t, res))
+	}
+
+	sess, err := s.GetSession("session-default-project-override")
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if sess.Project != "override-project" {
+		t.Fatalf("expected DefaultProject override %q, got %q", "override-project", sess.Project)
+	}
+
+	body := callResultJSON(t, res)
+	if body["project"] != "override-project" {
+		t.Fatalf("expected override-project in envelope, got %v", body["project"])
+	}
+}
+
+func TestSessionStartWithExplicitDirectoryIgnoresDefaultProject(t *testing.T) {
+	s := newMCPTestStore(t)
+
+	repoDir := filepath.Join(t.TempDir(), "explicit-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initTestGitRepo(t, repoDir)
+	cmd := exec.Command("git", "-C", repoDir, "remote", "add", "origin",
+		"git@github.com:user/explicit-dir-project.git")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v\n%s", err, out)
+	}
+
+	// DefaultProject set, but explicit directory should win.
+	cfg := MCPConfig{DefaultProject: "should-not-use-this"}
+	start := handleSessionStart(s, cfg, NewSessionActivity(10*time.Minute))
+	res, err := start(context.Background(), mcppkg.CallToolRequest{
+		Params: mcppkg.CallToolParams{Arguments: map[string]any{
+			"id":        "session-explicit-dir-wins",
+			"directory": repoDir,
+		}},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("session start: err=%v isError=%v text=%s", err, res.IsError, callResultText(t, res))
+	}
+
+	sess, err := s.GetSession("session-explicit-dir-wins")
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if sess.Project != "explicit-dir-project" {
+		t.Fatalf("expected explicit directory project %q, got %q", "explicit-dir-project", sess.Project)
+	}
+}
+
 // ─── Batch 4: Write handler schema + auto-detect ─────────────────────────────
 
 // TestWriteSchema_ProjectFieldOnlyForAmbiguousRecovery asserts that only the

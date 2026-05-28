@@ -708,7 +708,8 @@ func (s *Store) migrate() error {
 			project,
 			topic_key,
 			content='observations',
-			content_rowid='id'
+			content_rowid='id',
+			tokenize='porter unicode61'
 		);
 
 			CREATE TABLE IF NOT EXISTS user_prompts (
@@ -1004,6 +1005,10 @@ func (s *Store) migrate() error {
 	}
 
 	if err := s.migrateFTSTopicKey(); err != nil {
+		return err
+	}
+
+	if err := s.migrateFTSPorterTokenizer(); err != nil {
 		return err
 	}
 
@@ -1913,7 +1918,8 @@ func (s *Store) migrateFTSTopicKey() error {
 			project,
 			topic_key,
 			content='observations',
-			content_rowid='id'
+			content_rowid='id',
+			tokenize='porter unicode61'
 		);
 		INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
 		SELECT id, title, content, tool_name, type, project, topic_key
@@ -1938,6 +1944,66 @@ func (s *Store) migrateFTSTopicKey() error {
 		END;
 	`); err != nil {
 		return fmt.Errorf("migrate fts topic_key: %w", err)
+	}
+	return nil
+}
+
+// migrateFTSPorterTokenizer rebuilds the observations_fts table with the porter
+// stemmer when the existing table was created without it. This dramatically
+// improves search recall: "fixing" now matches "fix", "authenticated" matches
+// "authenticate", etc. The migration is idempotent — it checks the existing
+// CREATE TABLE SQL and only rebuilds when the porter tokenizer is absent.
+func (s *Store) migrateFTSPorterTokenizer() error {
+	var createSQL string
+	err := s.db.QueryRow(
+		"SELECT sql FROM sqlite_master WHERE type='table' AND name='observations_fts'",
+	).Scan(&createSQL)
+	if err != nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(createSQL), "porter") {
+		return nil
+	}
+
+	if _, err := s.execHook(s.db, `
+		DROP TRIGGER IF EXISTS obs_fts_insert;
+		DROP TRIGGER IF EXISTS obs_fts_update;
+		DROP TRIGGER IF EXISTS obs_fts_delete;
+		DROP TABLE IF EXISTS observations_fts;
+		CREATE VIRTUAL TABLE observations_fts USING fts5(
+			title,
+			content,
+			tool_name,
+			type,
+			project,
+			topic_key,
+			content='observations',
+			content_rowid='id',
+			tokenize='porter unicode61'
+		);
+		INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+		SELECT id, title, content, tool_name, type, project, topic_key
+		FROM observations
+		WHERE deleted_at IS NULL;
+
+		CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations BEGIN
+			INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+			VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+		END;
+
+		CREATE TRIGGER obs_fts_delete AFTER DELETE ON observations BEGIN
+			INSERT INTO observations_fts(observations_fts, rowid, title, content, tool_name, type, project, topic_key)
+			VALUES ('delete', old.id, old.title, old.content, old.tool_name, old.type, old.project, old.topic_key);
+		END;
+
+		CREATE TRIGGER obs_fts_update AFTER UPDATE ON observations BEGIN
+			INSERT INTO observations_fts(observations_fts, rowid, title, content, tool_name, type, project, topic_key)
+			VALUES ('delete', old.id, old.title, old.content, old.tool_name, old.type, old.project, old.topic_key);
+			INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+			VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+		END;
+	`); err != nil {
+		return fmt.Errorf("migrate fts porter tokenizer: %w", err)
 	}
 	return nil
 }
@@ -2933,13 +2999,16 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 		}
 	}
 
-	// Sanitize query for FTS5 — wrap each term in quotes to avoid syntax errors
+	// Sanitize query for FTS5 — OR-based with prefix matching for broader recall
 	ftsQuery := sanitizeFTS(query)
 
+	// BM25 column weights: title(10), content(1), tool_name(2), type(1), project(1), topic_key(5).
+	// Title matches are 10× more relevant than content matches; topic_key is
+	// boosted 5× because it carries semantic intent (e.g. "auth/login-flow").
 	sqlQ := `
 		SELECT o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
 		       o.scope, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.created_at, o.updated_at, o.deleted_at,
-		       fts.rank
+		       bm25(observations_fts, 10.0, 1.0, 2.0, 1.0, 1.0, 5.0) as rank
 		FROM observations_fts fts
 		JOIN observations o ON o.id = fts.rowid
 		WHERE observations_fts MATCH ? AND o.deleted_at IS NULL
@@ -2961,7 +3030,7 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 		args = append(args, normalizeScope(opts.Scope))
 	}
 
-	sqlQ += " ORDER BY fts.rank LIMIT ?"
+	sqlQ += " ORDER BY rank LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.queryItHook(s.db, sqlQ, args...)
@@ -5782,7 +5851,8 @@ func (s *Store) migrateLegacyObservationsTable() error {
 			project,
 			topic_key,
 			content='observations',
-			content_rowid='id'
+			content_rowid='id',
+			tokenize='porter unicode61'
 		);
 		INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
 		SELECT id, title, content, tool_name, type, project, topic_key
@@ -6039,16 +6109,27 @@ func stripPrivateTags(s string) string {
 	return result
 }
 
-// sanitizeFTS wraps each word in quotes so FTS5 doesn't choke on special chars.
-// "fix auth bug" → `"fix" "auth" "bug"`
+// sanitizeFTS builds an FTS5 query with prefix expansion on every term.
+// Each word is quoted to escape special characters, then suffixed with * so
+// "auth" matches "authentication", "authorize", etc. Combined with the porter
+// stemmer on the FTS5 table, "fixing" also matches "fix" and vice-versa.
+// Terms are joined with implicit AND so all keywords must appear somewhere
+// in the document, keeping precision high while the prefix+stemmer combo
+// provides the recall that was previously missing.
 func sanitizeFTS(query string) string {
 	words := strings.Fields(query)
-	for i, w := range words {
-		// Strip existing quotes to avoid double-quoting
-		w = strings.Trim(w, `"`)
-		words[i] = `"` + w + `"`
+	if len(words) == 0 {
+		return ""
 	}
-	return strings.Join(words, " ")
+	quoted := make([]string, 0, len(words))
+	for _, w := range words {
+		w = strings.Trim(w, `"`)
+		if w == "" {
+			continue
+		}
+		quoted = append(quoted, `"`+w+`"*`)
+	}
+	return strings.Join(quoted, " ")
 }
 
 // ─── Passive Capture ─────────────────────────────────────────────────────────

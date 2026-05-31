@@ -6210,6 +6210,110 @@ func TestSearchNormalizesProjectFilter(t *testing.T) {
 	}
 }
 
+func TestSearchPrefixMatchFindsPartialKeywords(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s1", "myproject", "/tmp"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	_, err := s.AddObservation(AddObservationParams{
+		SessionID: "s1",
+		Type:      "bugfix",
+		Title:     "Fixed authentication timeout in login flow",
+		Content:   "The authentication service was timing out after 30 seconds due to a misconfigured connection pool",
+		Project:   "myproject",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatalf("AddObservation: %v", err)
+	}
+
+	// "auth" should match "authentication" via prefix expansion
+	results, err := s.Search("auth", SearchOptions{Project: "myproject", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search prefix: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected prefix search 'auth' to match 'authentication', got 0 results")
+	}
+}
+
+func TestSearchPorterStemmerMatchesWordVariants(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s1", "myproject", "/tmp"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	_, err := s.AddObservation(AddObservationParams{
+		SessionID: "s1",
+		Type:      "bugfix",
+		Title:     "Fixing database connection leak",
+		Content:   "The connections were not being returned to the pool after query execution",
+		Project:   "myproject",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatalf("AddObservation: %v", err)
+	}
+
+	// "fix" should match "Fixing" via porter stemmer (fix → fix, fixing → fix)
+	results, err := s.Search("fix connection", SearchOptions{Project: "myproject", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search stemmer: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected porter stemmer to match 'fix' with 'Fixing', got 0 results")
+	}
+}
+
+func TestSearchBM25WeightsBoostTitleMatches(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s1", "myproject", "/tmp"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	// Observation with "login" in content only
+	_, err := s.AddObservation(AddObservationParams{
+		SessionID: "s1",
+		Type:      "decision",
+		Title:     "Database schema changes",
+		Content:   "Updated the login table to add email verification column",
+		Project:   "myproject",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatalf("AddObservation 1: %v", err)
+	}
+
+	// Observation with "login" in title
+	_, err = s.AddObservation(AddObservationParams{
+		SessionID: "s1",
+		Type:      "bugfix",
+		Title:     "Fixed login redirect loop",
+		Content:   "The redirect URL was incorrectly pointing back to the auth page",
+		Project:   "myproject",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatalf("AddObservation 2: %v", err)
+	}
+
+	results, err := s.Search("login", SearchOptions{Project: "myproject", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(results) < 2 {
+		t.Fatalf("expected at least 2 results, got %d", len(results))
+	}
+	// Title match should rank higher (first)
+	if results[0].Title != "Fixed login redirect loop" {
+		t.Fatalf("expected title-match result first, got %q", results[0].Title)
+	}
+}
+
 func TestRecentObservationsNormalizesProjectFilter(t *testing.T) {
 	s := newTestStore(t)
 
